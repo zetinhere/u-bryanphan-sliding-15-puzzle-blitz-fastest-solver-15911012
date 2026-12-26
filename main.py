@@ -16,7 +16,6 @@ moves, and A* stops only when the goal is taken from the frontier,
 so every answer is proven optimal by the search itself.
 """
 import os
-import heapq
 import lzma
 from binascii import a2b_base64
 
@@ -60,6 +59,7 @@ MDIST = tuple(tuple(row) for row in MDIST)
 # bit offset of the tile's position nibble inside its partition's
 # packed codes, the group's residual table, and its mirror flag.
 OFF = [[0] * 16, [0] * 16]
+GOFF = [[0] * 16, [0] * 16]
 RTAB = [[None] * 16, [None] * 16]
 MIRR = [[0] * 16, [0] * 16]
 BITS = [None] * 5
@@ -81,6 +81,7 @@ def load_tables():
         for gi, (tiles, ti, mirrored) in enumerate(part):
             for k, t in enumerate(tiles):
                 OFF[pi][t] = gi * 20 + 4 * k
+                GOFF[pi][t] = gi * 20
                 RTAB[pi][t] = RES[ti]
                 MIRR[pi][t] = mirrored
 
@@ -134,18 +135,33 @@ def solve(board):
         return manh + 2 * (a if a > b else b)
 
     h = bound(packs[0], packs[1], res_sums[0], res_sums[1], manh, blank)
-    heap = [(h, 0, 0, state, blank, -1, manh,
-             res_sums[0], res_sums[1], packs[0], packs[1])]
+    # Bucket frontier by f, deepest g first inside each f: f and g
+    # are small integers, so this beats a heap in Python.
+    buckets = [[[] for _ in range(80)] for _ in range(160)]
+    max_g = [-1] * 160
+    buckets[h][0].append((state, blank, -1, 0, manh,
+                           res_sums[0], res_sums[1], packs[0], packs[1]))
+    max_g[h] = 0
+    cur_f = h
     best = {state: 0}
-    counter = 0
-    push = heapq.heappush
-    pop = heapq.heappop
     adj = ADJ
     mdist = MDIST
-    while heap:
-        (f, neg_g, _, state, blank, prev, manh,
-         res0, res1, pack0, pack1) = pop(heap)
-        g = -neg_g
+    goff0, goff1 = GOFF
+    while True:
+        while cur_f < 160 and max_g[cur_f] < 0:
+            cur_f += 1
+        if cur_f >= 160:
+            return -1
+        g = max_g[cur_f]
+        bucket = buckets[cur_f][g]
+        (state, blank, prev, g, manh,
+         res0, res1, pack0, pack1) = bucket.pop()
+        if not bucket:
+            mg = g - 1
+            row = buckets[cur_f]
+            while mg >= 0 and not row[mg]:
+                mg -= 1
+            max_g[cur_f] = mg
         if best.get(state, 999) != g:
             continue
         if state == GOAL:
@@ -160,9 +176,10 @@ def solve(board):
                 continue
             # Partition 0: move the tile's nibble to the blank cell.
             o = off0[tile]
-            old_code = (pack0 >> (o - o % 20)) & 0xFFFFF
+            go = goff0[tile]
+            old_code = (pack0 >> go) & 0xFFFFF
             npack0 = (pack0 & ~(15 << o)) | (blank << o)
-            new_code = (npack0 >> (o - o % 20)) & 0xFFFFF
+            new_code = (npack0 >> go) & 0xFFFFF
             table = rtab0[tile]
             if mirr0[tile]:
                 nres0 = res0 + table[new_code ^ 0x33333] \
@@ -171,9 +188,10 @@ def solve(board):
                 nres0 = res0 + table[new_code] - table[old_code]
             # Partition 1, same update.
             o = off1[tile]
-            old_code = (pack1 >> (o - o % 20)) & 0xFFFFF
+            go = goff1[tile]
+            old_code = (pack1 >> go) & 0xFFFFF
             npack1 = (pack1 & ~(15 << o)) | (blank << o)
-            new_code = (npack1 >> (o - o % 20)) & 0xFFFFF
+            new_code = (npack1 >> go) & 0xFFFFF
             table = rtab1[tile]
             if mirr1[tile]:
                 nres1 = res1 + table[new_code ^ 0x33333] \
@@ -181,12 +199,30 @@ def solve(board):
             else:
                 nres1 = res1 + table[new_code] - table[old_code]
             nmanh = manh + mdist[tile][blank] - mdist[tile][nb]
-            hh = bound(npack0, npack1, nres0, nres1, nmanh, nb)
+            # Bound, inlined: correction bits of the six groups.
+            idx = (nb << 20) | (npack0 & 0xFFFFF)
+            corr0 = (b0[idx >> 3] >> (idx & 7)) & 1
+            idx = ((nb ^ 3) << 20) | (((npack0 >> 20) & 0xFFFFF) ^ 0x33333)
+            corr0 += (b0[idx >> 3] >> (idx & 7)) & 1
+            idx = (nb << 20) | (npack0 >> 40)
+            corr0 += (b1[idx >> 3] >> (idx & 7)) & 1
+            idx = (nb << 20) | (npack1 & 0xFFFFF)
+            corr1 = (b2[idx >> 3] >> (idx & 7)) & 1
+            idx = (nb << 20) | ((npack1 >> 20) & 0xFFFFF)
+            corr1 += (b3[idx >> 3] >> (idx & 7)) & 1
+            idx = (nb << 20) | (npack1 >> 40)
+            corr1 += (b4[idx >> 3] >> (idx & 7)) & 1
+            a = nres0 + corr0
+            b = nres1 + corr1
+            hh = nmanh + 2 * (a if a > b else b)
             best[ns] = ng
-            counter += 1
-            push(heap, (ng + hh, -ng, counter, ns, nb, blank,
-                        nmanh, nres0, nres1, npack0, npack1))
-    return -1
+            nf = ng + hh
+            buckets[nf][ng].append((ns, nb, blank, ng, nmanh,
+                                     nres0, nres1, npack0, npack1))
+            if ng > max_g[nf]:
+                max_g[nf] = ng
+            if nf < cur_f:
+                cur_f = nf
 
 
 def main():
